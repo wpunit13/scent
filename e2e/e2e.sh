@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 # Rebuild, redeploy, and verify the SCENT e2e stack.
-# Usage: e2e/e2e.sh [skip-build]   (skip-build = redeploy existing zip, skip mvn)
+# Usage: e2e/e2e.sh [skip-build] [--no-clean] [--keep-running]
+#   skip-build     : reuse existing plugin jars, skip mvn package
+#   --no-clean     : keep e2e/cache contents (default: wipe for a deterministic run)
+#   --keep-running : leave infra up after the checks (default: tear down)
+#
+# Default run: mvn package -> refresh plugin jars -> clean cache -> build a fresh
+# image (--no-cache) -> start -> verify -> tear down.
 set -euo pipefail
 cd "$(dirname "$0")"
 ROOT="$(cd .. && pwd)"
@@ -18,7 +24,19 @@ if [ -z "${JAVA_HOME:-}" ] || ! "$JAVA_HOME/bin/javac" -version 2>&1 | grep -q '
 fi
 export JAVA_HOME
 
-if [ "${1:-}" != "skip-build" ]; then
+SKIP_BUILD=0
+NO_CLEAN=0
+KEEP_RUNNING=0
+for arg in "$@"; do
+  case "$arg" in
+    skip-build) SKIP_BUILD=1 ;;
+    --no-clean) NO_CLEAN=1 ;;
+    --keep-running) KEEP_RUNNING=1 ;;
+    *) echo "unknown argument: $arg" >&2; exit 1 ;;
+  esac
+done
+
+if [ "$SKIP_BUILD" != 1 ]; then
   echo "== mvn package (includes unit tests)"
   (cd "$ROOT" && mvn -o clean package)
   echo "== refresh e2e/plugin from zip"
@@ -28,8 +46,13 @@ if [ "${1:-}" != "skip-build" ]; then
   rmdir plugin/scent-trino-plugin-0.1.0-SNAPSHOT
 fi
 
-echo "== docker build + up"
-docker compose build 2>&1 | tail -1
+if [ "$NO_CLEAN" != 1 ]; then
+  echo "== cleaning cache directory"
+  rm -rf cache && mkdir -p cache
+fi
+
+echo "== docker build (fresh image) + up"
+docker compose build --no-cache 2>&1 | tail -1
 docker compose up -d --force-recreate
 
 echo "== verifying shared cache volume mount"
@@ -67,7 +90,10 @@ docker compose exec -T postgres psql -U test -d test -v ON_ERROR_STOP=1 < postgr
 echo "== waiting for worker (first query)"
 worker=0
 for _ in $(seq 1 30); do
-  if python3 run-query.py "SELECT count(*) FROM scent.public.metrics" >/dev/null 2>&1; then worker=1; break; fi
+  # Two probes 2s apart: a node mid-boot can answer one query and 503 the next.
+  if python3 run-query.py "SELECT count(*) FROM scent.public.metrics" >/dev/null 2>&1 \
+     && sleep 2 \
+     && python3 run-query.py "SELECT count(*) FROM scent.public.metrics" >/dev/null 2>&1; then worker=1; break; fi
   sleep 5
 done
 [ "$worker" = 1 ] || { echo "FAIL: worker did not come up"; exit 1; }
@@ -146,7 +172,10 @@ echo "== restart survival (ADR-011: persist, do not wipe)"
 before_misses=$(docker compose logs trino-worker 2>/dev/null | grep -c 'cache miss' || true)
 docker compose restart trino-worker > /dev/null 2>&1
 for _ in $(seq 1 40); do
-  if python3 run-query.py "SELECT count(*) FROM scent.public.metrics" >/dev/null 2>&1; then break; fi
+  # Double probe: the same mid-boot 503 race as the startup wait.
+  if python3 run-query.py "SELECT count(*) FROM scent.public.metrics" >/dev/null 2>&1 \
+     && sleep 2 \
+     && python3 run-query.py "SELECT count(*) FROM scent.public.metrics" >/dev/null 2>&1; then break; fi
   sleep 5
 done
 check "restart: slice still served" 7425.0 "$(scalar "SELECT sum(value) FROM scent.public.metrics WHERE region='us-east'")"
@@ -159,11 +188,16 @@ check "restart: slice loaded from disk" 1 "$disk_loads"
 echo "== coordinator restart (planning notes must carry metadata across restarts)"
 docker compose restart trino-coordinator > /dev/null 2>&1
 for _ in $(seq 1 60); do
-  if curl -sf http://localhost:8080/v1/info 2>/dev/null | grep -q '"starting":false'; then break; fi
+  # /v1/info can flip to starting:false before the plugin stack is fully settled.
+  if curl -sf http://localhost:8080/v1/info 2>/dev/null | grep -q '"starting":false' \
+     && python3 run-query.py "SELECT count(*) FROM scent.public.metrics" >/dev/null 2>&1; then break; fi
   sleep 5
 done
 
 echo "== source outage (cache-first: fresh planning entries ride out a stopped source)"
+# Scoped to getTableHandle: the planning-refresh claim. An untrusted note-rebuilt handle may
+# still attempt one fast-failing applyFilter verify-pushdown during the outage; the query
+# itself stays cache-served. See todo.md follow-ups.
 planning_calls() { docker compose logs trino-coordinator 2>/dev/null | grep -c 'Forwarding ConnectorMetadata.getTableHandle' || true; }
 docker compose stop postgres > /dev/null 2>&1
 calls_before=$(planning_calls)
@@ -201,6 +235,15 @@ while IFS= read -r worker_id; do
 done <<EOF
 $worker_ids
 EOF
+
+if [ "$KEEP_RUNNING" = 1 ]; then
+  echo
+  echo "== infra is up. Query with:"
+  echo "   python3 run-query.py \"SELECT count(*) FROM scent.public.metrics\""
+else
+  echo "== tearing down"
+  docker compose down
+fi
 
 echo
 echo "== $pass passed, $fail failed"
