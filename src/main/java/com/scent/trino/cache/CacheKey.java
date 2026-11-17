@@ -7,6 +7,11 @@ import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
 
+import io.airlift.slice.Slice;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -88,40 +93,76 @@ public final class CacheKey {
      */
     public String pathSegment()
     {
-        return encode(table + "|" + canonicalPartition() + "|" + version);
+        return safe(table + "|" + canonicalPartition() + "|" + version);
     }
 
     /**
-     * Canonical rendering of the partition domains, entries sorted by column name so the on-disk
-     * layout is identical on every worker regardless of map iteration order (ADR-013).
+     * Shell-safe directory segment for the partition, sorted by column name for a deterministic
+     * on-disk layout (ADR-013). Single-value domains render as col=value; anything else is hashed.
+     * '=' is percent-encoded, so a value can never forge the '.'-joined column boundary. Identity
+     * only — never parsed back.
      */
     public String canonicalPartition()
     {
         Map<String, Domain> domains = partition.getDomains().orElse(Map.of());
         if (domains.isEmpty()) {
-            return partition.toString();
+            return partition.isNone() ? "none" : "all";
         }
-        String joined = domains.entrySet().stream()
+        return domains.entrySet().stream()
                 .sorted(Map.Entry.comparingByKey())
-                .map(entry -> entry.getKey() + "=" + entry.getValue())
-                .collect(Collectors.joining(", "));
-        return "{" + joined + "}";
+                .map(entry -> entry.getKey() + "=" + segmentFor(entry.getValue()))
+                .collect(Collectors.joining("."));
     }
 
-    private static String encode(String value)
+    private static String segmentFor(Domain domain)
     {
-        StringBuilder out = new StringBuilder(value.length() + 16);
+        if (!domain.isSingleValue()) {
+            return sha256(domain.toString());
+        }
+        Object value = domain.getSingleValue();
+        String rendered;
+        if (value instanceof Slice slice) {
+            rendered = slice.toStringUtf8();
+        }
+        else if (value instanceof Number || value instanceof Boolean) {
+            rendered = value.toString();
+        }
+        else {
+            rendered = sha256(domain.toString());
+        }
+        return safe(rendered);
+    }
+
+    /** Percent-encodes any char outside [A-Za-z0-9._-]. */
+    private static String safe(String value)
+    {
+        StringBuilder out = new StringBuilder(value.length() + 8);
         for (int index = 0; index < value.length(); index++) {
             char c = value.charAt(index);
-            if (c == '%' || c == '{' || c == '}' || c == '[' || c == ']' || c == '|'
-                    || c == ' ' || c == '?' || c == '#' || c == '"') {
-                out.append('%').append(String.format("%02X", (int) c));
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+                    || c == '.' || c == '_' || c == '-') {
+                out.append(c);
             }
             else {
-                out.append(c);
+                out.append('%').append(String.format("%02X", (int) c));
             }
         }
         return out.toString();
+    }
+
+    private static String sha256(String value)
+    {
+        try {
+            StringBuilder hex = new StringBuilder(64);
+            for (byte b : MessageDigest.getInstance("SHA-256")
+                    .digest(value.getBytes(StandardCharsets.UTF_8))) {
+                hex.append(String.format("%02x", b));
+            }
+            return hex.toString();
+        }
+        catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
     }
 
     @Override

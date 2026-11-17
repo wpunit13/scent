@@ -4,11 +4,13 @@ import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.type.BigintType;
+import io.trino.spi.type.VarcharType;
 import org.junit.jupiter.api.Test;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
 
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.spi.predicate.TupleDomain.withColumnDomains;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -53,7 +55,24 @@ class CacheKeyTest {
         CacheKey bFirst = new CacheKey(new SchemaTableName("schema", "table"), withColumnDomains(new LinkedHashMap<>(Map.of("col-b", domainB, "col-a", domainA))), null);
 
         assertEquals(aFirst.canonicalPartition(), bFirst.canonicalPartition());
-        assertTrue(aFirst.canonicalPartition().startsWith("{col-a="));
-        assertTrue(aFirst.canonicalPartition().contains("col-b="));
+        assertEquals("col-a=1.col-b=2", aFirst.canonicalPartition());
+    }
+
+    @Test
+    void canonicalPartitionRendersVarcharValue()
+    {
+        CacheKey key = new CacheKey(new SchemaTableName("schema", "table"),
+                withColumnDomains(Map.of("region", Domain.singleValue(VarcharType.VARCHAR, utf8Slice("eu.west")))), null);
+
+        assertEquals("region=eu.west", key.canonicalPartition());
+    }
+
+    @Test
+    void canonicalPartitionHashesNonSingleValueDomains()
+    {
+        CacheKey key = new CacheKey(new SchemaTableName("schema", "table"),
+                withColumnDomains(Map.of("region", Domain.notNull(VarcharType.VARCHAR))), null);
+
+        assertTrue(key.canonicalPartition().matches("region=[0-9a-f]{64}"));
     }
 }
