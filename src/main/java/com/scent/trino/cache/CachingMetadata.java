@@ -332,11 +332,11 @@ public final class CachingMetadata implements InvocationHandler {
         log.debug("[SCENT SPI] applyFilter pushing partition domain {} onto {}", incomingPartition, caching);
 
         // Cache-first: a fresh table entry plans without the delegate when a trusted filtered
-        // handle is remembered for this exact domain. An untrusted one (rebuilt from a note) may
-        // serve a cache hit but must never drive a delegate read presented as filtered, so it is
-        // upgraded through the delegate whenever this cycle proves the delegate reachable, and
-        // served only as an untrusted handle otherwise. Unknown domains must go through, because
-        // a slice for them does not exist yet and the source read needs the delegate anyway.
+        // handle is remembered for this exact domain. An untrusted one (rebuilt from a note) is
+        // ALWAYS re-verified here through the delegate pushdown — the only way it earns trust.
+        // Skipping the attempt when the table entry looks fresh made verification unreachable
+        // after a restart (fresh note, no delegate contact, populate refused forever). Unknown
+        // domains go through: no slice exists for them yet.
         Optional<TableMetadataCache.RememberedFiltered> remembered = metadataCache.getFilteredHandle(caching.getSchemaTableName(), merged);
         if (remembered.isEmpty() && tableFresh(caching.getSchemaTableName())) {
             remembered = planningNotes.readSliceNote(CacheKey.of(caching.getSchemaTableName(), CacheKey.nameKeyed(merged, partitionHandles)))
@@ -345,7 +345,6 @@ public final class CachingMetadata implements InvocationHandler {
                 metadataCache.putFilteredHandle(caching.getSchemaTableName(), merged, remembered.get().handle(), false);
             }
         }
-        boolean delegateProvenUp = caching.isDelegateHandleTrusted() && metadataCache.refreshedViaDelegate(caching.getSchemaTableName());
         if (remembered.isPresent() && remembered.get().trusted() && tableFresh(caching.getSchemaTableName())) {
             log.info("[SCENT SPI] serving filtered handle for {} from planning cache", merged);
             return Optional.of(new ConstraintApplicationResult<>(
@@ -360,25 +359,11 @@ public final class CachingMetadata implements InvocationHandler {
                     Constant.TRUE,
                     false));
         }
-        if (remembered.isPresent() && !delegateProvenUp) {
-            // Serve the untrusted handle only for its cache-hit chance; the page source refuses
-            // to repopulate with it, so a miss degrades to the delegate read's own outcome.
-            log.info("[SCENT SPI] serving unverified filtered handle for {} from planning cache", merged);
-            return Optional.of(new ConstraintApplicationResult<>(
-                    new CachingTableHandle(
-                            remembered.get().handle(),
-                            caching.getSchemaTableName(),
-                            merged,
-                            caching.getColumnHandles(),
-                            caching.getColumnTypes(),
-                            false),
-                    withoutPartitionColumns(summary, partitionHandles),
-                    Constant.TRUE,
-                    false));
-        }
 
         Optional<ConstraintApplicationResult<ConnectorTableHandle>> result;
         try {
+            // Marker matches the default-case wording so the e2e outage grep can count this too.
+            log.debug("[SCENT SPI] Forwarding ConnectorMetadata.applyFilter to the delegate");
             result = (Optional<ConstraintApplicationResult<ConnectorTableHandle>>) method.invoke(
                     delegate,
                     session,
