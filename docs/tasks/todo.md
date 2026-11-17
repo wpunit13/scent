@@ -73,3 +73,44 @@ Queue order: T18 (per-split cache keys, next) → T11 (bucket subdivision) → T
 ## Later — storage evolution
 - [ ] Migrate slice format parquet-avro → trino-parquet + trino-filesystem (drops ~68MB hadoop, keeps Parquet files)
 - [ ] Format-version marker in filename/directory for deliberate old-file handling
+- [ ] Evaluate Vortex file format as a production evolution of Parquet. Production slices are
+      ~140M records per partition — large, repeatedly scanned, column-projected — so decode and
+      conversion costs are live, not theoretical, and the tiny-e2e-slice argument does not
+      apply. The comparison unit is the END-TO-END hit read (file → Trino Page), not raw format
+      throughput: Parquet also pays decode (dictionaries, levels) plus Block/Page
+      materialization; Vortex only wins if its decode + Block conversion beats that whole
+      pipeline — vortex-java's zero-copy FFM MemorySegment reads are the candidate for a
+      near-zero-copy Flat-layout Block view (the integration decision that decides it).
+      READER EXISTS (changes the calculus): io.github.dfa1.vortex:vortex-reader:0.20.0 — pure
+      Java, FFM (JDK 25+), no JNI, ~800KB, writer in Java too, cross-validated against the
+      Rust reference + 398 real-world datasets, Apache-2.0. Dependency risk recorded: young
+      project (low stars, small bus factor, AI-assisted codebase) — mitigated by
+      cross-validation and permissive license. Remaining adapter work is now days-to-weeks,
+      not months: Chunk/Arena lifecycle → ConnectorPageSource mapping, nullability,
+      per-column layout policy. Gating facts: (1) gate 0, cheapest first: profile the existing
+      ParquetSliceReader hit path on a production-shaped 140M-row slab — split decode vs
+      Page/Block materialization vs rest; if conversion share is small, Vortex has little room
+      and the question resolves before any adapter work; (2) benchmark on a throwaway branch
+      (bench/vortex-parquet): JMH, worker JVM settings, same disk, whole-slice and 3-of-N
+      projected reads, wall/CPU/RSS, file → Page for BOTH formats (no more lower-bound-only
+      caveat); decision rule agreed up front, adopt only if p95 hit latency improves >=25% or
+      RSS drop buys materially bigger per-worker cache. e2e keeps Parquet regardless
+      (1 KB slices).
+
+## Follow-ups (2026-11-15 session)
+- [ ] Pushdown-failure backoff (TableMetadataCache, ~15 lines: failure-stamp map per
+      table+domain) — only if SCENT ever runs against a source that HANGS on connect
+      (firewall drop, filtered network), to bound down-source probes to one per refresh
+      window. Measured not-needed today: a refused connect is instant, and the outage
+      phase is zero-contact because handles re-trust during restart-survival (postgres
+      still up at that point).
+- [x] Outage e2e grep decision measured out: an untrusted note-rebuilt handle attempts ONE
+      opportunistic applyFilter verify-pushdown during the outage (fails fast, data still
+      fully cache-served), so counting it makes "no delegate call" fail by design. The
+      check stays scoped to getTableHandle (planning refresh). Follow-up if we want literal
+      zero-contact outage: move the untrusted-handle verify to the actual-miss path (worker
+      side, at repopulate time) instead of planning time.
+- [ ] Cache-dir naming rotation (2026-11-15): canonicalPartition switched to
+      `col=value` segments (`region=eu-west`). Directories written by a pre-change
+      build are unreachable to new builds — keys rotate, files are not deleted. Only
+      matters if cache dirs are hand-copied between builds.
