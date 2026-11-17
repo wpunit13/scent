@@ -73,31 +73,42 @@ Queue order: T18 (per-split cache keys, next) → T11 (bucket subdivision) → T
 ## Later — storage evolution
 - [ ] Migrate slice format parquet-avro → trino-parquet + trino-filesystem (drops ~68MB hadoop, keeps Parquet files)
 - [ ] Format-version marker in filename/directory for deliberate old-file handling
-- [ ] Evaluate Vortex file format as a production evolution of Parquet. Production slices are
-      ~140M records per partition — large, repeatedly scanned, column-projected — so decode and
-      conversion costs are live, not theoretical, and the tiny-e2e-slice argument does not
-      apply. The comparison unit is the END-TO-END hit read (file → Trino Page), not raw format
-      throughput: Parquet also pays decode (dictionaries, levels) plus Block/Page
-      materialization; Vortex only wins if its decode + Block conversion beats that whole
-      pipeline — vortex-java's zero-copy FFM MemorySegment reads are the candidate for a
-      near-zero-copy Flat-layout Block view (the integration decision that decides it).
-      READER EXISTS (changes the calculus): io.github.dfa1.vortex:vortex-reader:0.20.0 — pure
-      Java, FFM (JDK 25+), no JNI, ~800KB, writer in Java too, cross-validated against the
-      Rust reference + 398 real-world datasets, Apache-2.0. Dependency risk recorded: young
-      project (low stars, small bus factor, AI-assisted codebase) — mitigated by
-      cross-validation and permissive license. Remaining adapter work is now days-to-weeks,
-      not months: Chunk/Arena lifecycle → ConnectorPageSource mapping, nullability,
-      per-column layout policy. Gating facts: (1) gate 0, cheapest first: profile the existing
-      ParquetSliceReader hit path on a production-shaped 140M-row slab — split decode vs
-      Page/Block materialization vs rest; if conversion share is small, Vortex has little room
-      and the question resolves before any adapter work; (2) benchmark on a throwaway branch
-      (bench/vortex-parquet): JMH, worker JVM settings, same disk, whole-slice and 3-of-N
-      projected reads, wall/CPU/RSS, file → Page for BOTH formats (no more lower-bound-only
-      caveat); decision rule agreed up front, adopt only if p95 hit latency improves >=25% or
-      RSS drop buys materially bigger per-worker cache. e2e keeps Parquet regardless
-      (1 KB slices).
+- [ ] Vortex format evaluation — PROPOSAL VALIDATED AGAINST UPSTREAM SOURCE: the drafted
+      upstream issue was over-asking. Three findings from bench/vortex-java-upstream source
+      audit: (1) decoded arrays are backed EITHER by the mmap region OR the chunk arena;
+      mmap-backed layouts (Flat leaves, dict segments) live in the READER's file arena —
+      VortexReader.open maps the whole file into its own arena and javadoc says buffers stay
+      valid zero-copy slices until THAT arena closes; (2) VortexReader.decodeChunk(idx,
+      columns) is ALREADY PUBLIC and documented as a self-contained Chunk valid until closed
+      and while the reader stays open — caller-controlled lifetime exists today;
+      (3) segmentIfPresent() is marked "Vortex-internal" — our v2 adapter uses it; promote
+      or switch to materialize(). CONTENTION: a zero-copy Trino-Block adapter may be
+      buildable TODAY (hold reader open, decodeChunk per chunk, LongArrayBlock/DictionaryBlock
+      mmap-backed, no per-column copy) — UNTESTED, and it is the next experiment before any
+      upstream issue. The issue ask narrows to: is mmap-backed backing guaranteed per
+      layout/encoding, and is holding the reader arena to keep pages sanctioned? Do not file
+      until that experiment runs; bench keeps the scripts and adapter v3 slots in cleanly.
+      V3 MEASURED: decodeChunk-based architecture (reader-held-open, self-contained chunks,
+      public API only) = full 2.09-3.76 s / proj 2.23-3.96 s — statistically equal to scan-
+      based v2 (2.61/1.56). That equality is the decisive finding: the residual cost is NOT
+      scan-lifecycle or arena-lifetime overhead; it is the mmap-to-heap crossing (Trino's
+      LongArrayBlock needs heap long[]; segment.toArray is one structural copy both
+      architectures pay identically) plus Block construction. True zero-copy needs a custom
+      Trino Block reading directly from MemorySegment — trino-parquet-class engineering.
+      UPSTREAM ISSUE: now legitimate and fully scoped, with a two-architecture data trail;
+      ask = sanctioned zero-copy Block construction over decoded segments (recipe or helper);
+      update bench/ISSUE-PROPOSAL.md with the v2+v3 cells before posting.
 
 ## Follow-ups (2026-11-15 session)
+- [ ] File the upstream vortex-java issue from bench/ISSUE-PROPOSAL.md (zero-copy Block
+      construction over decoded segments; ask = which helper shape they'd bless, helper built
+      via our PR). After blessing: build any shape they choose; then the deep side is ours —
+      custom zero-copy Trino Block over MemorySegment + memory accounting + lifetime proof,
+      trino-parquet-class complexity (3-6 focused weeks, bench/ is the regression harness).
+      Adoption gate BEFORE any build: re-run bench/gen_csv.py against real production column
+      distributions — the 2.3-2.5x may compress toward par on messier data, and then the
+      weeks-long build never pays for itself. Full context and the four-rung measured ladder
+      live ONLY in bench/ (self-contained by design); see bench/README.md for why it exists.
 - [ ] Pushdown-failure backoff (TableMetadataCache, ~15 lines: failure-stamp map per
       table+domain) — only if SCENT ever runs against a source that HANGS on connect
       (firewall drop, filtered network), to bound down-source probes to one per refresh
