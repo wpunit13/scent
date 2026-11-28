@@ -33,6 +33,14 @@ final class ParquetSliceWriter {
             List<String> columnNames,
             List<String> typeNames,
             TypeManager typeManager) throws IOException {
+        return open(target, columnNames, typeNames, typeManager, ParquetWriterOptions.builder().build());
+    }
+
+    static StreamingWriter open(Path target,
+            List<String> columnNames,
+            List<String> typeNames,
+            TypeManager typeManager,
+            ParquetWriterOptions writerOptions) throws IOException {
         validate(columnNames, typeNames, typeManager);
         Files.createDirectories(target.getParent());
         Path temporary = target.getParent().resolve("slice-" + UUID.randomUUID() + ".parquet.tmp");
@@ -54,7 +62,7 @@ final class ParquetSliceWriter {
                             output,
                             schema.messageType(),
                             schema.primitiveTypes(),
-                            ParquetWriterOptions.builder().build(),
+                            writerOptions,
                             CompressionCodec.GZIP,
                             "SCENT / Trino " + BuildInfo.trinoVersion(),
                             Optional.of(DateTimeZone.UTC),

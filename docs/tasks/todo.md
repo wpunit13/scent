@@ -98,6 +98,34 @@ Queue order: T18 (per-split cache keys, next) → T11 (bucket subdivision) → T
       UPSTREAM ISSUE: now legitimate and fully scoped, with a two-architecture data trail;
       ask = sanctioned zero-copy Block construction over decoded segments (recipe or helper);
       update bench/ISSUE-PROPOSAL.md with the v2+v3 cells before posting.
+      REAL-SHAPE GATE (the adoption precondition, DONE — bench/RealGateLeg.java +
+      gen_real_csv.py, adversarial shape: 1200 skewed regions, ~35%-distinct customer_id,
+      8% nulls, boolean; 100M rows; sinks verified identical): sizes Parquet 841 MB vs
+      Vortex 1.1 GB (Parquet 1.31x — synthetic size win inverted); projected (region+value)
+      Vortex 2.51 s vs Parquet 4.10 s (Vortex 1.63x — win HOLDS but shrunk from 2.5x);
+      full (5 cols) Parquet 8.78 s vs Vortex 9.34 s (parity, synthetic 2.3x gone).
+      POINTED-QUERY extension (bench/PointedQueryLeg.java, filters evaluated engine-side —
+      real Trino path): all five shapes go to Vortex 1.2-1.5x (eq 1.3x, in3 1.34x, range 1.5x,
+      combo 1.2x, eqproj 1.2x; eqproj sink broken by null-handling asymmetry — times valid).
+      ZONE-MAP PRUNING (bench/PrunedVortexLeg.java, ScanOptions.withFilter — the lever
+      Parquet-through-our-reader lacks): eq 0.25-0.30 s (~26x vs Parquet), in3 0.71 s (~11x),
+      combo 0.39-0.47 s (~14x), range 0.85 s (~3.7x); match counts identical to unpruned legs.
+      PRUNING IS THE TRANSLATIVE FINDING: SCENT's hit pattern IS the cache-key query
+      (WHERE region=X), so with Vortex a slice read costs proportional to the matching zones,
+      not the 140M-row slice size — >10x on the cached-read path for hot-key hits, free from
+      the library, no upstream issue needed for THIS part. Adoption work it adds: predicate
+      pushdown into the adapter (Trino TupleDomain -> ScanFilter at CachingPageSourceProvider).
+      ISSUE PROPOSAL remains scoped to the Block-boundary zero-copy ask; the pruning story
+      strengthens the case for filing. Full gate verdict: projected 1.63x + pruning >10x vs
+      full-scan parity and size -1.31x — adoption case is workload-shaped (projection-heavy
+      hit patterns), exactly like SCENT's.
+      GATE VERDICT: on realistic shapes Vortex is NOT strictly dominant — it wins the
+      projected case 1.63x (the common analytic case), ties full scan, loses size 1.31x.
+      DECISION: file the upstream issue with the real-shape caveat attached (honest and
+      strengthens it: "projected win survives real data at 1.63x; full-scan and size do
+      not") — the zero-copy payoff then applies where it matters, projections. ADOPTION
+      still gated on the post-blessing zero-copy build AND a real production partition
+      (genuine data, not adversarial simulation) before any rollout.
 
 ## Follow-ups (2026-11-15 session)
 - [ ] File the upstream vortex-java issue from bench/ISSUE-PROPOSAL.md (zero-copy Block

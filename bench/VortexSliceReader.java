@@ -7,7 +7,9 @@ import io.github.dfa1.vortex.reader.ScanIterator;
 import io.github.dfa1.vortex.reader.ScanOptions;
 import io.github.dfa1.vortex.reader.VortexReader;
 import io.github.dfa1.vortex.reader.array.Array;
+import io.github.dfa1.vortex.reader.array.BoolArray;
 import io.github.dfa1.vortex.reader.array.DoubleArray;
+import io.github.dfa1.vortex.reader.array.MaskedArray;
 import io.github.dfa1.vortex.reader.array.LongArray;
 import io.github.dfa1.vortex.reader.array.VarBinArray;
 import io.github.dfa1.vortex.reader.array.VarBinDictArray;
@@ -124,7 +126,66 @@ public final class VortexSliceReader {
             return new Page(blocks);
         }
 
+        private Block maskedBlock(io.github.dfa1.vortex.reader.array.MaskedArray masked, String typeName) {
+            int positions = (int) masked.length();
+            BoolArray validity = masked.validity();
+            Array inner = masked.inner();
+            BlockBuilder builder = switch (typeName) {
+                case "double" -> DoubleType.DOUBLE.createBlockBuilder(null, positions);
+                case "bigint" -> BigintType.BIGINT.createBlockBuilder(null, positions);
+                case "varchar" -> VarcharType.VARCHAR.createBlockBuilder(null, positions);
+                case "boolean" -> io.trino.spi.type.BooleanType.BOOLEAN.createBlockBuilder(null, positions);
+                default -> throw new IllegalArgumentException("Unsupported masked type " + typeName);
+            };
+            switch (inner) {
+                case DoubleArray doubles -> {
+                    for (int i = 0; i < positions; i++) {
+                        if (validity.getBoolean(i)) {
+                            DoubleType.DOUBLE.writeDouble(builder, doubles.getDouble(i));
+                        } else {
+                            builder.appendNull();
+                        }
+                    }
+                }
+                case LongArray longs -> {
+                    for (int i = 0; i < positions; i++) {
+                        if (validity.getBoolean(i)) {
+                            BigintType.BIGINT.writeLong(builder, longs.getLong(i));
+                        } else {
+                            builder.appendNull();
+                        }
+                    }
+                }
+                case io.github.dfa1.vortex.reader.array.BoolArray bools -> {
+                    for (int i = 0; i < positions; i++) {
+                        if (validity.getBoolean(i)) {
+                            io.trino.spi.type.BooleanType.BOOLEAN.writeBoolean(builder, bools.getBoolean(i));
+                        } else {
+                            builder.appendNull();
+                        }
+                    }
+                }
+                case VarBinArray varBin -> {
+                    for (int i = 0; i < positions; i++) {
+                        if (validity.getBoolean(i)) {
+                            VarcharType.VARCHAR.writeSlice(builder, Slices.utf8Slice(varBin.getString(i)));
+                        } else {
+                            builder.appendNull();
+                        }
+                    }
+                }
+                default -> throw new IllegalArgumentException(
+                        "Unsupported masked inner: " + inner.getClass().getSimpleName());
+            }
+            return builder.build();
+        }
+
         private Block toBlock(Array array, String typeName) {
+            // Nullability: vortex wraps null-bearing columns in MaskedArray; strip to the
+            // inner values and build the Trino Block with a null mask.
+            if (array instanceof io.github.dfa1.vortex.reader.array.MaskedArray masked) {
+                return maskedBlock(masked, typeName);
+            }
             int positions = (int) array.length();
             if (array instanceof VarBinArray varBin && typeName.equals("varchar")) {
                 return varcharBlock(varBin, positions);

@@ -4,6 +4,7 @@ libs/
 data/
 # Compiled harness classes; rebuilt by the legs' javac step
 bench-classes/
+*.class
 # Upstream clone (fetchable via: git clone --depth 1 https://github.com/dfa1/vortex-java.git vortex-java-upstream)
 vortex-java-upstream/
 # Profiler/experiment scratch

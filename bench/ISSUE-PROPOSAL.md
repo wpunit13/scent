@@ -1,57 +1,86 @@
-# Sanctioned zero-copy Block construction over decoded segments? (Trino integration case study, with measurements)
+# Segment lifetime/validity contract — would you bless one? (Trino cache connector, benchmarks included)
 
-## TL;DR
+## The question
 
-We integrated vortex-java 0.20.0 as the slice-file format candidate for a Trino cache connector. Your format and decode kernels are excellent — raw consumption beats batch Parquet reads by 2.3-2.5x on a 100M-row production-shaped slice, from a smaller file. We then built the Trino adapter two different ways (see below), used only documented public APIs, eliminated per-row access, and proved the remaining gap sits exactly at the **mmap-segment → engine-Block crossing**. The question for you: **would you take a PR for a sanctioned zero-copy Block-construction helper (or a documented recipe), and if so where should it live?**
+We use vortex-java 0.20.0 as the slice format in a Trino cache connector. The only supported path from your decoded segments to Trino's column types is `segment.toArray(...)` — a copy from mmap to heap on every read. Which of these would you accept?
 
-## The measured ladder
+1. **Docs only.** A per-layout statement of which `Array` families are mmap-backed views and which are arena copies, and whether a segment may outlive `chunk.close()` while the reader stays open.
+2. **A small accessor.** A supported replacement for what `segmentIfPresent()` does today (it's marked Vortex-internal), e.g. `asFixedWidthSegment()` per primitive family — no-copy when segment-backed, materialized copy otherwise, same lifetime statement.
+3. **An explicit no.** One line in `docs/explanation.md` ("byte-level access is out of scope; use `materialize()`") and we stop asking.
 
-Everything below reproduces from one folder (`./run-all.sh full`) on macOS aarch64 / Temurin JDK 25. Forked JMH (3 forks x 5 iterations) for the library legs; identical per-row output work across legs; sinks checksummed (`region` byte-lengths + `value`/`day`/`id` bits) so every leg provably decodes the same 100M-row values.
+We'd implement (1) or (2) as a PR, and we'd like to know which parts of the API you consider stable before 1.0.
 
-| Leg | Architecture | Full scan | Projected (2 of 4 cols) |
+## Why we're asking
+
+We built the Trino adapter two ways and measured both. The short version: your formats and kernels are fast — raw consumption beats our Parquet path at every filtered/projected shape, and zone-map pruning is spectacular on our workload. The one thing we can't cross is the copy at the boundary:
+
+- Every read pays `materialize()` → `toArray` → heap, then either per-position builder writes or `LongArrayBlock` construction. Instrumented on the projected path: **segment/toArray is only ~2% of wall time (35 ms), Block construction ~8% (179 ms), allocation is 5.7 GB per 100M-row scan**, and the rest is per-row consumption of the returned heap-backed pages. A zero-copy Block reading your segments directly removes the copy *and* changes what the per-row consumption costs — but building it against the current API means depending on a method your docs call Vortex-internal, with undocumented lifetime.
+- What we do **not** claim anymore: that `toArray` alone explains the adapter-vs-raw gap. The 90% bucket dominates, and profiling that split further is our job, not yours. The ask is about the copy, the allocation, and giving integrators a sanctioned way to build engine views.
+
+Pattern we observed in the source (your confirmation is the ask): **views are reader-anchored; decode output is chunk-arena-anchored.** If that's right and blessed, an integrator can hold the reader open, keep pages valid for the engine's lifetime, and build engine Blocks straight over the segments.
+
+## What we measured
+
+Everything reproduces from one folder (`./run-all.sh full`, branch link in 6). 100M rows per dataset, sinks checksummed across legs. Warm page cache; JMH 3 forks × 5 iters for library legs, min–max of warm passes for the adapter legs.
+
+**Synthetic slice** (5-key dict utf8, I64, F64, I64; one Parquet row group; GZIP — our production codec):
+
+| Leg | Full | Projected |
+|---|---|---|
+| Vortex raw (`fold()` loops, no engine objects) | 0.69 s | 0.44 s |
+| Parquet (trino-parquet, vectorized) | 1.58 s | 1.08 s |
+| Adapter v1 (per-row getters → builders) | 3.25 s | 2.95 s |
+| Adapter v2 (`materialize()` + bulk `toArray`, `LongArrayBlock`, bulk `DictionaryBlock`) | 2.61 s | 1.56 s |
+| Adapter v3 (`decodeChunk`, reader held open, 6 passes) | 2.06-2.76 s | 1.49-2.10 s |
+
+v3 ≈ v2 within variance — so the residual vs raw is the segment→heap crossing plus Block construction, not scan or lifecycle overhead. (An earlier 3.76 s outlier was a 3-pass artifact; retracted.)
+
+**Adversarial slice** (1200-key skewed dict, 8% nulls, 35%-distinct varbin, boolean):
+
+| Axis | Parquet | Vortex |
+|---|---|---|
+| File size | **841 MB** | 1.1 GB |
+| Projected (region+value) | 4.10 s | **2.51 s** (1.63×) |
+| Full (5 cols) | **8.78 s** | 9.34 s (parity) |
+
+**Pointed queries, filters applied engine-side** (warm; no pruning engaged — both formats scan and decode everything, and filter):
+
+| Query | Parquet | Vortex | Speedup |
 |---|---|---|---|
-| Vortex raw | `scan()` + `LongArray.fold` / `DoubleArray.fold` / `forEachByteLength` — no engine objects | **0.69 s** | **0.44 s** |
-| Parquet production | Trino's trino-parquet reader (file → Trino Page), vectorized | 1.58 s | 1.08 s |
-| Trino adapter v1 (ours) | scan + per-row getters (`getLong(i)`, `getByteLength(i)`) into per-position `BlockBuilder` writes | 3.25 s | 2.95 s |
-| Trino adapter v2 (ours) | scan + `materialize(ALLOCATOR)` / `segmentIfPresent()` per column, bulk `segment.toArray(ValueLayout)`, direct `LongArrayBlock(positions, Optional.empty(), long[])`, dict varbin → `DictionaryBlock` via bulk `dictCodesSegs().toArray()` | 2.61 s | 1.56 s |
-| Trino adapter v3 (ours) | **`VortexReader.decodeChunk(index, columns)` per page** — the public self-contained-chunk API, reader held open across the whole page source; same per-column materialization as v2 | 2.09-3.76 s | 2.23-3.96 s |
+| `region = 'r022'` | 7.0 s | **5.4 s** | 1.30× |
+| `region IN (r001,r002,r003)` | 7.9 s | **5.9 s** | 1.34× |
+| `day BETWEEN 18300 AND 18664` (~90% sel.) | 3.2 s | **2.1 s** | 1.52× |
+| eq + range | 5.9 s | **4.8 s** | 1.23× |
+| eq + projected `sum(value)` | 6.1 s | **5.1 s** | 1.20× |
 
-File sizes: CSV 2.8 GB → Vortex (default encodings) **364 MB** vs Parquet **386 MB** (written by Trino's native writer, GZIP). With the `--compact` preset Vortex is 237 MB but loses both read legs ~2-2.7x — consistent with `docs/explanation.md`'s note that compact trades read speed for size.
+**Zone-map pruning** (`ScanOptions.withFilter`; match counts identical to the unpruned legs). Disclosure: `region` is uniformly random over 1200 keys, so min/max stats can't prune this — the gains come from the dictionary-aware zone path (`DictFilter`), visible in the reader source. Parquet side has no pushdown wired through our (single-row-group) files, so this table is Vortex-pruned vs both-unpruned, not Parquet-pruned vs Vortex-pruned:
 
-## What we eliminated on our side (using only documented public APIs)
+| Query | Parquet (unpruned) | Vortex `withFilter` |
+|---|---|---|
+| eq | 7.0 s | **0.25-0.30 s** (~26×) |
+| IN-3 | 7.9 s | **0.71 s** (~11×) |
+| eq + range | 5.9 s | **0.39-0.47 s** (~14×) |
+| range | 3.2 s | **0.85 s** (~3.7×) |
 
-- **Per-row getter dispatch** (v1 → v2): `materialize()` + `segmentIfPresent()` + `toArray` for fixed-width columns; `PType.byteSize()` to bulk-read dict codes with the right width; dictionary string values map straight onto Trino's `DictionaryBlock` (codes + shared dictionary), no per-row strings.
-- **Scan/arena lifetime overhead** (v2 → v3): the public `decodeChunk()` self-contained-chunk API with the reader held open for the source's lifetime, exactly as its javadoc sanctions.
+Pruning works today and is independent of this ask — mentioning it because it's the same zero-copy question at a different layer: the pruned path returns tiny row counts per zone, where per-position copies hurt proportionally the most.
 
-## The decisive finding: the residual is structural, and it is ours to name
+## If you bless it, what we take on
 
-v2 (streaming scan) and v3 (random-access self-contained chunks) are **statistically equal**. That eliminates scan-lifecycle and arena-lifetime overhead as explanations. What both architectures still pay identically:
+A zero-copy Trino Block is a custom `Block` over `MemorySegment` — our risk, our work, not yours. Sketch of what we'd own:
 
-1. **The mmap-to-heap crossing.** Trino's `LongArrayBlock` constructor takes a heap `long[]`; `segment.toArray(ValueLayout.JAVA_LONG)` is the single structural copy every path must pay today. The mmap-backed segments exist and are stable for the reader's lifetime — the copy exists only because no sanctioned way to hand them to the engine as a Block exists.
-2. **Trino-side Block construction** — per-position builder writes (the `DoubleType` column: Trino 483 has no `DoubleArrayBlock`, so `value` cannot even take the direct-array path) and the copies inside `build()`. Trino-API work; we are not asking you to touch it.
+- **Page lifetime:** build Blocks only from reader-anchored segments; hold the reader open until all derived Blocks are unreachable; copy any chunk-arena segment to heap before its chunk closes. Use-after-unmap must throw, not crash — FFM gives that, we'd test it.
+- **Spill/exchange:** custom Blocks need a `BlockEncoding`; we'd copy to a standard heap encoding at serialization, paying only for pages that leave the fragment.
+- **Memory accounting:** report the reader's mapped size as retained so the engine's memory pools see it.
+- **Operator fast paths:** known risk — some operators specialize on concrete Block types. If we proceed, we'll benchmark filter/hash-agg/join-build vs `LongArrayBlock` before adopting, and report honestly either way.
+- **Doubles:** Trino 483 lacks `DoubleArrayBlock`; view-based long-bits reinterpretation removes the per-position writes for the `f64` column (cost split per column type not yet profiled).
+- If the prototype shows the costs outweigh the gain, we report that and withdraw.
 
-Point (1) is where the two data points above can't reach: the segments are right there, zero-copy from your decoder, and a Block that reads them directly would move the adapter from ~2.6 s toward your 0.69 s raw floor — flipping Vortex from 1.4-1.9x *behind* Parquet to roughly **1.5-2x ahead** end-to-end in a real system.
+More detail on the integration plan than any reviewer should read in an issue lives in our notes; happy to share.
 
-## The ask
+## Why this fits vortex-java
 
-Build the missing bridge as a first-class, sanctioned surface, in one of these shapes (happy to be told a fourth):
+`docs/explanation.md` already states "zero-copy" and "no virtual dispatch in hot loops" as principles — the consumer boundary is where that currently stops. An "engine-vector materialization" leg in the `performance` module (it already has the Parquet-batch comparison) would make this first-class for any JVM engine that keeps decoded vectors per chunk while operators consume them.
 
-1. **A helper in `reader.array`** — e.g. `BlockViews` or per-family `asF64Segment()/asI64Segment()`-style accessors that guarantee the returned segment is the decoded backing store and document its validity window relative to `chunk.close()` / `reader.close()`, layout family by layout family (which ones are pure mmap views vs materialized copies).
-2. **A documented recipe** — the sanctioned way for an integrator to implement an engine `Block`/vector directly over your `MemorySegment`s (what strides, alignment, and lifetime rules to rely on per layout encoding).
-3. **An explicit no** — if byte-level control is deliberately out of scope for the library, saying so in `docs/explanation.md` would send integrators to the copy path with confidence rather than hope.
+## Reproducer
 
-Today `segmentIfPresent()` is marked **"Vortex-internal"**, which correctly tells application code to prefer typed accessors — but also means the zero-copy integrator path has no sanctioned entry point at all. The accessors to build it all exist; what's missing is the blessing.
-
-## Why this fits vortex-java's goals
-
-`docs/explanation.md` frames "zero-copy everywhere" and "no virtual dispatch in hot loops" as design principles. That story currently ends at `chunk.close()` or at `toArray`. Extending zero-copy to the consumer boundary is the same principle one layer further out, and the cost model is identical to the one that motivated your kernels: our measured raw-vs-Parquet gap says the format wins the race your benchmarks care about; the missing piece is the last 100 ms per chunk of handoff.
-
-## Environment
-
-- vortex-java 0.20.0 (reader + writer + CLI), pure-Java FFM stack, no JNI, no Unsafe
-- Temurin JDK 25, macOS aarch64 (Apple M-series)
-- Data: 100M rows x 4 columns (utf8 low-cardinality ~5 distinct dict-encoded, I64, F64, I64), written by the CLI with default encodings; source CSV 2.8 GB
-- Parquet comparison: Trino native writer (GZIP); read through Trino's trino-parquet reader; Hardwood 1.1.0.Beta3 batch API for the library-level leg
-- Adapter versions: ~250 lines each, three generations with the full optimization trail preserved
-
-Happy to share the whole benchmark folder, three adapter sources, and raw JMH output — and to implement the helper ourselves as a PR if you'll point us at the shape you'd want (API placement, validity-window semantics, and which layouts are in scope would be the deciding details).
+Branch `bench/vortex-vs-parquet` on `github.com/wpunit13/scent` — committed folder `bench/` containing the harness, data generators, three adapter generations (optimization trail included for audit), `run-all.sh` (regenerates every table from scratch), consolidated results (`RESULTS.md`), and the integration notes (`ADAPTER-NOTES.md`). JDK 25, macOS aarch64 (Apple M1 Pro, 16 GB, G1). Raw JMH output available on request.
