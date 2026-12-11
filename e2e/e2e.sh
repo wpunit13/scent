@@ -11,6 +11,12 @@ PYTHON="${PYTHON:-python3}"
 SKIP_BUILD=0
 if [ "${1:-}" = "skip-build" ]; then SKIP_BUILD=1; shift; fi
 
+# Check the daemon before starting the Maven build.
+if ! docker_info="$(docker info 2>&1)"; then
+  echo "error: Docker is not available; start Docker and try again" >&2
+  exit 1
+fi
+
 # Fail early on a bad catalog config. The plugin rejects a malformed cache.partition-column.* value
 # only when Trino creates the catalog, i.e. after the Maven build, the docker build and the stack
 # start (minutes of work). This reads etc/*/catalog/scent.properties on the host and takes
