@@ -75,7 +75,7 @@ rm -rf cache
 mkdir -p cache
 
 echo "== docker compose up"
-docker compose up -d --force-recreate --scale trino-worker=2
+docker compose up -d --force-recreate --scale trino-worker=3
 
 echo "== verification"
 "$PYTHON" verify.py

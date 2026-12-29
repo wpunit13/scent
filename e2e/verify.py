@@ -30,7 +30,7 @@ from harness import (
 
 # Timing (attempts x seconds). Forty attempts at five-second intervals exceed the 3-minute refresh window.
 WAIT = (40, 5)
-EXPECTED_WORKERS = 2
+EXPECTED_WORKERS = 3
 
 CACHE_MISS = "cache miss"
 CACHE_HIT = "cache hit"
@@ -227,88 +227,119 @@ def query_results(ctx: Context) -> None:
     for spec in QUERY_CHECKS:
         ctx.check_query(spec.name, spec.sql, spec.expected, spec.extract)
 
-# Keep this scenario disabled until per-slice single-flight locking is implemented.
-# Concurrent cold queries can otherwise populate and publish the same slice more than once,
-# even when they run on a single worker.
-# @scenario("concurrent two-worker slice publish and read")
-# def concurrent_worker_slice(ctx: Context) -> None:
-#     # This partition is unused by the earlier checks, so the first wave races to populate one
-#     # cold slice. The same key is then read concurrently to confirm both workers can see it.
-#     sql = "SELECT count(*) FROM scent.public.tenant_transactions WHERE tenant_id = 1 AND event_date = DATE '2023-01-01'"
-#     expected_rows = 13
-#     concurrency = 16
-#
-#     def run_wave() -> List[object]:
-#         barrier = Barrier(concurrency)
-#
-#         def run_one():
-#             barrier.wait(timeout=15)
-#             return scalar(ctx.query(sql))
-#
-#         with ThreadPoolExecutor(max_workers=concurrency) as executor:
-#             futures = [executor.submit(run_one) for _ in range(concurrency)]
-#             results = []
-#             for future in futures:
-#                 try:
-#                     results.append(future.result())
-#                 except Exception as error:
-#                     results.append(f"query error: {error}")
-#             return results
-#
-#     worker_ids = ctx.stack.container_ids(WORKER)
-#     miss_needle = "cache miss for public.tenant_transactions"
-#     hit_needle = "cache hit for public.tenant_transactions"
-#     publish_needle = "published slice public.tenant_transactions"
-#     before_misses = ctx.stack.log_count_by_container(WORKER, miss_needle)
-#     before_hits = ctx.stack.log_count_by_container(WORKER, hit_needle)
-#     before_publishes = ctx.stack.log_count_by_container(WORKER, publish_needle)
-#
-#     cold_results = run_wave()
-#     ctx.check("concurrent cold queries return the correct count", [expected_rows] * concurrency, cold_results)
-#     after_misses = ctx.stack.log_count_by_container(WORKER, miss_needle)
-#     after_hits = ctx.stack.log_count_by_container(WORKER, hit_needle)
-#     after_publishes = ctx.stack.log_count_by_container(WORKER, publish_needle)
-#     cold_workers = {
-#         worker_id for worker_id in worker_ids
-#         if after_misses.get(worker_id, 0) > before_misses.get(worker_id, 0)
-#         or after_hits.get(worker_id, 0) > before_hits.get(worker_id, 0)
-#     }
-#     cold_event_counts = {
-#         worker_id[:12]: (after_misses.get(worker_id, 0) - before_misses.get(worker_id, 0))
-#         + (after_hits.get(worker_id, 0) - before_hits.get(worker_id, 0))
-#         for worker_id in worker_ids
-#     }
-#     publish_counts = {
-#         worker_id[:12]: after_publishes.get(worker_id, 0) - before_publishes.get(worker_id, 0)
-#         for worker_id in worker_ids
-#     }
-#     print(f"cold cache events by worker: {cold_event_counts}", flush=True)
-#     print(f"slice publishes by worker: {publish_counts}", flush=True)
-#     ctx.check("cold slice queries were processed by both workers", len(worker_ids), len(cold_workers))
-#     publish_count = sum(
-#         after_publishes.get(worker_id, 0) - before_publishes.get(worker_id, 0)
-#         for worker_id in worker_ids
-#     )
-#     ctx.check("concurrent cold requests published the slice once", 1, publish_count)
-#
-#     # Cache directory names contain the rendered TupleDomain (including brackets), not SQL text.
-#     slice_files = ctx.stack.worker_files_by_container(path_contains="{[1]}")
-#     ctx.check(
-#         "one tenant slice file is visible on every worker",
-#         len(worker_ids),
-#         sum(len(files) == 1 for files in slice_files.values()),
-#     )
-#     note_files = [
-#         path for path in (E2E_DIR / "cache" / "public.tenant_transactions").rglob("slice-note.json")
-#         if "{[1]}" in str(path)
-#     ]
-#     note_is_valid = False
-#     if len(note_files) == 1:
-#         try:
-#             note_is_valid = isinstance(json.loads(note_files[0].read_text(encoding="utf-8")), dict)
-#         except (OSError, json.JSONDecodeError):
-#             pass
-#     ctx.check("concurrent queries left exactly one readable slice-note file", True, note_is_valid)
+@scenario("concurrent multi-worker slice publish and warm read")
+def concurrent_worker_slice(ctx: Context) -> None:
+    # This partition is unused by the earlier checks, so the first wave races to populate one
+    # cold slice. A second wave then reads concurrently to verify warm hits and zero repopulation.
+    sql = "SELECT count(*) FROM scent.public.tenant_transactions WHERE tenant_id = 1 AND event_date = DATE '2023-01-01'"
+    expected_rows = 13
+    concurrency = 16
+
+    def run_wave() -> List[object]:
+        barrier = Barrier(concurrency)
+
+        def run_one():
+            barrier.wait(timeout=15)
+            return scalar(ctx.query(sql))
+
+        with ThreadPoolExecutor(max_workers=concurrency) as executor:
+            futures = [executor.submit(run_one) for _ in range(concurrency)]
+            results = []
+            for future in futures:
+                try:
+                    results.append(future.result())
+                except Exception as error:
+                    results.append(f"query error: {error}")
+            return results
+
+    def deltas(before: dict[str, int], after: dict[str, int]) -> dict[str, int]:
+        return {
+            worker_id[:12]: after.get(worker_id, 0) - before.get(worker_id, 0)
+            for worker_id in worker_ids
+        }
+
+    worker_ids = ctx.stack.container_ids(WORKER)
+    miss_needle = "cache miss for public.tenant_transactions"
+    hit_needle = "cache hit for public.tenant_transactions"
+    publish_needle = "published slice public.tenant_transactions"
+
+    # --- Wave 1: cold concurrent populate ---
+    before_misses = ctx.stack.log_count_by_container(WORKER, miss_needle)
+    before_hits = ctx.stack.log_count_by_container(WORKER, hit_needle)
+    before_publishes = ctx.stack.log_count_by_container(WORKER, publish_needle)
+
+    cold_results = run_wave()
+    ctx.check("concurrent cold queries return the correct count", [expected_rows] * concurrency, cold_results)
+
+    after_misses = ctx.stack.log_count_by_container(WORKER, miss_needle)
+    after_hits = ctx.stack.log_count_by_container(WORKER, hit_needle)
+    after_publishes = ctx.stack.log_count_by_container(WORKER, publish_needle)
+
+    cold_miss_deltas = deltas(before_misses, after_misses)
+    cold_hit_deltas = deltas(before_hits, after_hits)
+    cold_publish_deltas = deltas(before_publishes, after_publishes)
+    cold_workers = {
+        worker_id for worker_id in worker_ids
+        if after_misses.get(worker_id, 0) > before_misses.get(worker_id, 0)
+           or after_hits.get(worker_id, 0) > before_hits.get(worker_id, 0)
+    }
+    print(f"cold misses by worker: {cold_miss_deltas}", flush=True)
+    print(f"cold hits by worker: {cold_hit_deltas}", flush=True)
+    print(f"cold publishes by worker: {cold_publish_deltas}", flush=True)
+
+    ctx.check(
+        "cold slice queries were processed by multiple workers",
+        True,
+        len(cold_workers) >= min(2, len(worker_ids)),
+        )
+    ctx.check("concurrent cold requests published the slice once", 1, sum(cold_publish_deltas.values()))
+
+    # Cache directory names contain the rendered TupleDomain (including brackets), not SQL text.
+    slice_files = ctx.stack.worker_files_by_container(path_contains="{[1]}")
+    ctx.check(
+        "one tenant slice file is visible on every worker",
+        len(worker_ids),
+        sum(len(files) == 1 for files in slice_files.values()),
+    )
+
+    for pattern in ("*.populate.lock", "*.parquet.tmp", "*.lock.new"):
+        leftovers = ctx.stack.worker_files_by_container(name=pattern, path_contains="{[1]}")
+        ctx.check(
+            f"no leftover {pattern} files remain after cold wave",
+            0,
+            sum(len(files) for files in leftovers.values()),
+        )
+
+    # --- Wave 2: warm concurrent reads ---
+    warm_results = run_wave()
+    ctx.check("concurrent warm queries return the correct count", [expected_rows] * concurrency, warm_results)
+
+    warm_after_misses = ctx.stack.log_count_by_container(WORKER, miss_needle)
+    warm_after_hits = ctx.stack.log_count_by_container(WORKER, hit_needle)
+    warm_after_publishes = ctx.stack.log_count_by_container(WORKER, publish_needle)
+
+    warm_miss_deltas = deltas(after_misses, warm_after_misses)
+    warm_hit_deltas = deltas(after_hits, warm_after_hits)
+    warm_publish_deltas = deltas(after_publishes, warm_after_publishes)
+    print(f"warm misses by worker: {warm_miss_deltas}", flush=True)
+    print(f"warm hits by worker: {warm_hit_deltas}", flush=True)
+    print(f"warm publishes by worker: {warm_publish_deltas}", flush=True)
+
+    ctx.check("warm wave produced zero cache misses", 0, sum(warm_miss_deltas.values()))
+    ctx.check("warm wave produced zero slice publishes", 0, sum(warm_publish_deltas.values()))
+    ctx.check("warm wave served every query from cache", True, sum(warm_hit_deltas.values()) >= concurrency)
+
+    note_files = [
+        path for path in (E2E_DIR / "cache" / "public.tenant_transactions").rglob("slice-note.json")
+        if "{[1]}" in str(path)
+    ]
+    note_is_valid = False
+    if len(note_files) == 1:
+        try:
+            note_is_valid = isinstance(json.loads(note_files[0].read_text(encoding="utf-8")), dict)
+        except (OSError, json.JSONDecodeError):
+            pass
+    ctx.check("concurrent queries left exactly one readable slice-note file", True, note_is_valid)
 
 @scenario("populate, then hit")
 def populate_then_hit(ctx: Context) -> None:

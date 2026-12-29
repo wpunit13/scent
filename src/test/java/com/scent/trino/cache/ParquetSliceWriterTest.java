@@ -25,6 +25,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ParquetSliceWriterTest
 {
+    private static final String ATTEMPT_ID = "test-attempt";
     private static final TypeManager UNUSED_TYPE_MANAGER = (TypeManager) java.lang.reflect.Proxy.newProxyInstance(
             TypeManager.class.getClassLoader(),
             new Class<?>[] {TypeManager.class},
@@ -35,6 +36,7 @@ class ParquetSliceWriterTest
     {
         assertThrows(IllegalStateException.class, () -> ParquetSliceWriter.open(
                 Path.of("unused", "slice.parquet"),
+                ATTEMPT_ID,
                 List.of(),
                 List.of(),
                 null));
@@ -45,6 +47,7 @@ class ParquetSliceWriterTest
     {
         assertThrows(IllegalArgumentException.class, () -> ParquetSliceWriter.open(
                 Path.of("unused", "slice.parquet"),
+                ATTEMPT_ID,
                 List.of("a"),
                 List.of(),
                 UNUSED_TYPE_MANAGER));
@@ -55,6 +58,7 @@ class ParquetSliceWriterTest
     {
         assertThrows(IllegalArgumentException.class, () -> ParquetSliceWriter.open(
                 Path.of("unused", "slice.parquet"),
+                ATTEMPT_ID,
                 List.of("a"),
                 Arrays.asList((String) null),
                 UNUSED_TYPE_MANAGER));
@@ -73,7 +77,7 @@ class ParquetSliceWriterTest
                 (proxy, method, arguments) -> method.getName().equals("fromSqlType") ? BigintType.BIGINT : null);
 
         try (ParquetSliceWriter.StreamingWriter writer = ParquetSliceWriter.open(
-                cacheDirectory.resolve("slice.parquet"), List.of("a"), List.of("bigint"), typeManager)) {
+                cacheDirectory.resolve("slice.parquet"), ATTEMPT_ID, List.of("a"), List.of("bigint"), typeManager)) {
             assertThrows(IllegalArgumentException.class, () -> writer.write(twoChannels));
         }
     }
@@ -88,6 +92,7 @@ class ParquetSliceWriterTest
 
         try (ParquetSliceWriter.StreamingWriter writer = ParquetSliceWriter.open(
                 cacheDirectory.resolve("slice.parquet"),
+                ATTEMPT_ID,
                 List.of("sales-region", "sales region", "2nd"),
                 List.of("bigint", "bigint", "bigint"),
                 typeManager)) {
@@ -119,7 +124,7 @@ class ParquetSliceWriterTest
         jsonValues.forEach(value -> VarcharType.VARCHAR.writeSlice(jsonBuilder, utf8Slice(value)));
         Path file = cacheDirectory.resolve("json.parquet");
         try (ParquetSliceWriter.StreamingWriter writer = ParquetSliceWriter.open(
-                file, List.of("payload"), List.of("json"), typeManager)) {
+                file, ATTEMPT_ID, List.of("payload"), List.of("json"), typeManager)) {
             writer.write(new Page(jsonBuilder.build()));
             writer.complete();
         }
