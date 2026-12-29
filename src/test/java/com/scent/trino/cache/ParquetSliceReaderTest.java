@@ -23,10 +23,12 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ParquetSliceReaderTest {
     private static final int PAGE_ROWS = 8192;
+    private static final String ATTEMPT_ID = "test-attempt";
     private static final TypeManager TYPE_MANAGER = (TypeManager) java.lang.reflect.Proxy.newProxyInstance(
             TypeManager.class.getClassLoader(),
             new Class<?>[] {TypeManager.class},
@@ -67,6 +69,15 @@ class ParquetSliceReaderTest {
         return new Page(bigint.build(), varchar.build(), bool.build(), doubleValue.build());
     }
 
+    private static FileSliceStore.WriteSession beginWrite(
+            FileSliceStore store,
+            CacheKey key,
+            List<String> columnNames,
+            List<String> columnTypes) throws IOException {
+        FileSliceStore.WriteClaim claim = store.beginWrite(key, columnNames, columnTypes);
+        return assertInstanceOf(FileSliceStore.WriteClaim.Acquired.class, claim).session();
+    }
+
     private static List<Page> drain(ConnectorPageSource source) throws IOException {
         List<Page> pages = new ArrayList<>();
         try {
@@ -87,7 +98,7 @@ class ParquetSliceReaderTest {
     void streamsRowsInChunksOfAtMost8192(@TempDir Path directory) throws IOException {
         Path file = directory.resolve("many-rows.parquet");
         try (ParquetSliceWriter.StreamingWriter writer = ParquetSliceWriter.open(
-                file, List.of("n"), List.of("bigint"), TYPE_MANAGER)) {
+                file, ATTEMPT_ID, List.of("n"), List.of("bigint"), TYPE_MANAGER)) {
             writer.write(bigintPage(PAGE_ROWS + 17));
             writer.complete();
         }
@@ -110,7 +121,7 @@ class ParquetSliceReaderTest {
     void emptyParquetFileReturnsNoPages(@TempDir Path directory) throws IOException {
         Path file = directory.resolve("empty.parquet");
         try (ParquetSliceWriter.StreamingWriter writer = ParquetSliceWriter.open(
-                file, List.of("n"), List.of("bigint"), TYPE_MANAGER)) {
+                file, ATTEMPT_ID, List.of("n"), List.of("bigint"), TYPE_MANAGER)) {
             writer.complete();
         }
 
@@ -121,7 +132,7 @@ class ParquetSliceReaderTest {
     void invalidChannelIndexIsRejectedAndFileCanBeClosed(@TempDir Path directory) throws IOException {
         Path file = directory.resolve("one-column.parquet");
         try (ParquetSliceWriter.StreamingWriter writer = ParquetSliceWriter.open(
-                file, List.of("n"), List.of("bigint"), TYPE_MANAGER)) {
+                file, ATTEMPT_ID, List.of("n"), List.of("bigint"), TYPE_MANAGER)) {
             writer.write(bigintPage(1));
             writer.complete();
         }
@@ -136,8 +147,8 @@ class ParquetSliceReaderTest {
         FileSliceStore store = new FileSliceStore(1024 * 1024, TYPE_MANAGER, directory, Map.of());
         CacheKey key = cacheKey("matching-schema");
         List<String> columnTypes = List.of("bigint", "varchar", "boolean", "double");
-        try (FileSliceStore.WriteSession session = store.beginWrite(
-                key, List.of("n", "text", "enabled", "ratio"), columnTypes)) {
+        try (FileSliceStore.WriteSession session = beginWrite(
+                store, key, List.of("n", "text", "enabled", "ratio"), columnTypes)) {
             session.write(mixedPage());
             session.complete();
         }
@@ -158,8 +169,8 @@ class ParquetSliceReaderTest {
         FileSliceStore store = new FileSliceStore(1024 * 1024, TYPE_MANAGER, directory, Map.of());
         CacheKey key = cacheKey("mismatched-schema");
         List<String> storedTypes = List.of("bigint", "varchar", "boolean", "double");
-        try (FileSliceStore.WriteSession session = store.beginWrite(
-                key, List.of("n", "text", "enabled", "ratio"), storedTypes)) {
+        try (FileSliceStore.WriteSession session = beginWrite(
+                store, key, List.of("n", "text", "enabled", "ratio"), storedTypes)) {
             session.write(mixedPage());
             session.complete();
         }

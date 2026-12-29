@@ -21,7 +21,6 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
-import static java.util.Objects.requireNonNull;
 import java.util.Optional;
 
 @Slf4j
@@ -48,8 +47,9 @@ public class CachingPageSourceProvider implements ConnectorPageSourceProvider {
         if (split instanceof CachingSplit caching) {
             int[] channels = channelsFor(columns, caching);
             if (channels != null) {
+                List<Integer> channelList = Arrays.stream(channels).boxed().toList();
                 Optional<ConnectorPageSource> cached = sliceStore.openRead(
-                        caching.getCacheKey(), Arrays.stream(channels).boxed().toList(), caching.cachedChannelTypes());
+                        caching.getCacheKey(), channelList, caching.cachedChannelTypes());
                 if (cached.isPresent()) {
                     log.debug("[SCENT] cache hit for {}", caching.getCacheKey());
                     return cached.get();
@@ -64,17 +64,50 @@ public class CachingPageSourceProvider implements ConnectorPageSourceProvider {
                                     + " from the delegate: the cached delegate handle was rebuilt from a planning note and needs one "
                                     + "successful query against the delegate to be verified again");
                 }
-                log.debug("[SCENT] cache miss for {}, populating", caching.getCacheKey());
-                ConnectorPageSource source = delegate.createPageSource(
-                        transaction,
-                        session,
-                        caching.getDelegateSplit(),
-                        caching.getDelegateTableHandle(),
-                        tableCredentials,
-                        // Raw slice read: all columns, no dynamic filter, so the slice is reusable
-                        caching.cachedChannelOrder(),
-                        DynamicFilter.EMPTY);
-                return new PopulatingPageSource(source, caching, channels, sliceStore);
+
+                FileSliceStore.WriteClaim claim;
+                try {
+                    claim = sliceStore.beginWrite(caching.getCacheKey(), caching.cachedChannelNames(), caching.cachedChannelTypes());
+                }
+                catch (IOException e) {
+                    log.error("[SCENT] failed to claim slice write {}, executing uncached", caching.getCacheKey(), e);
+                    claim = new FileSliceStore.WriteClaim.Unavailable();
+                }
+
+                if (claim instanceof FileSliceStore.WriteClaim.AlreadyCached) {
+                    Optional<ConnectorPageSource> racedHit = sliceStore.openRead(
+                            caching.getCacheKey(), channelList, caching.cachedChannelTypes());
+                    if (racedHit.isPresent()) {
+                        log.debug("[SCENT] cache hit after lock race for {}", caching.getCacheKey());
+                        return racedHit.get();
+                    }
+                    // if expired or invalidated in the meantime — fall through to delegate
+                    claim = new FileSliceStore.WriteClaim.Unavailable();
+                }
+
+                if (!(claim instanceof FileSliceStore.WriteClaim.Acquired(var writeSession))) {
+                    log.debug("[SCENT] cache miss for cache key {}", caching.getCacheKey());
+                    return delegate.createPageSource(transaction, session, caching.getDelegateSplit(),
+                            caching.getDelegateTableHandle(), tableCredentials, columns, dynamicFilter);
+                }
+                try {
+                    log.debug("[SCENT] cache miss for cache key {}, populating...", caching.getCacheKey());
+                    ConnectorPageSource source = delegate.createPageSource(
+                            transaction,
+                            session,
+                            caching.getDelegateSplit(),
+                            caching.getDelegateTableHandle(),
+                            tableCredentials,
+                            // Raw slice read: all columns, no dynamic filter, so the slice is reusable
+                            caching.cachedChannelOrder(),
+                            DynamicFilter.EMPTY);
+                    return new PopulatingPageSource(source, caching, channels, writeSession);
+                }
+                catch (RuntimeException | Error e) {
+                    try { writeSession.abort(); }
+                    catch (IOException cleanup) { e.addSuppressed(cleanup); }
+                    throw e;
+                }
             }
             // Requested column unknown to the cached layout (e.g. schema changed mid-flight):
             // degrade to the delegate read for this split.
@@ -148,7 +181,6 @@ public class CachingPageSourceProvider implements ConnectorPageSourceProvider {
         private final ConnectorPageSource delegate;
         private final CachingSplit split;
         private final int[] channels;
-        private final FileSliceStore sliceStore;
         private FileSliceStore.WriteSession writeSession;
         private boolean cacheable;
         private boolean completionHandled;
@@ -157,23 +189,12 @@ public class CachingPageSourceProvider implements ConnectorPageSourceProvider {
                 ConnectorPageSource delegate,
                 CachingSplit split,
                 int[] channels,
-                FileSliceStore sliceStore) {
+                FileSliceStore.WriteSession writeSession) {
             this.delegate = delegate;
             this.split = split;
             this.channels = channels;
-            this.sliceStore = sliceStore;
-            this.cacheable = sliceStore.isEnabled();
-            if (cacheable) {
-                try {
-                    this.writeSession = sliceStore.beginWrite(
-                            split.getCacheKey(), split.cachedChannelNames(), split.cachedChannelTypes());
-                    cacheable = writeSession != null;
-                }
-                catch (Exception e) {
-                    cacheable = false;
-                    log.warn("[SCENT] failed to start slice write {}", split.getCacheKey(), e);
-                }
-            }
+            this.writeSession = writeSession;
+            this.cacheable = writeSession != null;
         }
 
         @Override
@@ -269,7 +290,7 @@ public class CachingPageSourceProvider implements ConnectorPageSourceProvider {
                     if (result == WriteResult.CAP_EXCEEDED) {
                         cacheable = false;
                         writeSession = null;
-                        log.debug("[SCENT] skipped oversized slice {} (limit {} bytes)", split.getCacheKey(), sliceStore.maxBytes());
+                        log.debug("[SCENT] skipped oversized slice {}", split.getCacheKey());
                     }
                     else if (result == WriteResult.CLOSED) {
                         cacheable = false;

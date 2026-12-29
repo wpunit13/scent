@@ -26,16 +26,25 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.lang.reflect.Proxy;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static io.trino.spi.predicate.TupleDomain.withColumnDomains;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -51,6 +60,7 @@ class CachingPageSourceProviderTest {
         DynamicFilter lastDynamicFilter;
         ConnectorPageSource lastSource;
         List<Page> pagesToServe = List.of();
+        final AtomicInteger callCount = new AtomicInteger();
 
         @Override
         public ConnectorPageSource createPageSource(
@@ -61,6 +71,7 @@ class CachingPageSourceProviderTest {
                 Optional<ConnectorTableCredentials> tableCredentials,
                 List<ColumnHandle> columns,
                 DynamicFilter dynamicFilter) {
+            callCount.incrementAndGet();
             lastSplit = split;
             lastTable = table;
             lastColumns = List.copyOf(columns);
@@ -76,6 +87,34 @@ class CachingPageSourceProviderTest {
     private final RecordingDelegate delegate = new RecordingDelegate();
     private final FileSliceStore store = new FileSliceStore(1024 * 1024, null, null, Map.of());
     private final CachingPageSourceProvider provider = new CachingPageSourceProvider(delegate, store);
+
+    private static DynamicFilter markerDynamicFilter() {
+        return (DynamicFilter) Proxy.newProxyInstance(
+                DynamicFilter.class.getClassLoader(),
+                new Class<?>[] {DynamicFilter.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "isComplete" -> true;
+                    case "isAwaitable" -> false;
+                    case "isBlocked" -> DynamicFilter.NOT_BLOCKED;
+                    case "toString" -> "marker-dynamic-filter";
+                    case "equals" -> proxy == args[0];
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    default -> null;
+                });
+    }
+
+    private static FileSliceStore.WriteSession beginAcquired(
+            FileSliceStore diskStore,
+            CacheKey key,
+            List<String> names,
+            List<String> types) throws IOException {
+        FileSliceStore.WriteClaim claim = diskStore.beginWrite(key, names, types);
+        return assertInstanceOf(FileSliceStore.WriteClaim.Acquired.class, claim).session();
+    }
+
+    private static Path lockFor(FileSliceStore diskStore, CacheKey key) {
+        return diskStore.fileFor(key).resolveSibling(key.getVersion() + ".populate.lock");
+    }
 
     private static Block byteBlock(int value) {
         return new ByteArrayBlock(1, Optional.empty(), new byte[] {(byte) value});
@@ -147,43 +186,45 @@ class CachingPageSourceProviderTest {
         return pages;
     }
 
-    private static List<Path> temporaryFiles(Path directory) throws IOException {
+    private static List<Path> leftoverArtifacts(Path directory) throws IOException {
         if (Files.notExists(directory)) {
             return List.of();
         }
         try (var paths = Files.walk(directory)) {
-            return paths.filter(path -> path.getFileName().toString().endsWith(".parquet.tmp")).toList();
+            return paths
+                    .filter(Files::isRegularFile)
+                    .filter(path -> {
+                        String name = path.getFileName().toString();
+                        return name.endsWith(".populate.lock")
+                                || name.endsWith(".parquet.tmp")
+                                || name.endsWith(".new");
+                    })
+                    .toList();
         }
     }
 
     @Test
-    void missStreamsPagesAndProjectsRequestedColumnsWhenDiskCachingIsDisabled() throws IOException {
-        // Raw pages in cached layout [a, b]
-        Block rawA = byteBlock(1);
+    void missPassesThroughWithCallerColumnsAndFilterWhenDiskCachingIsDisabled() throws IOException {
         Block rawB = byteBlock(2);
-        Block rawA2 = byteBlock(3);
-        Block rawB2 = byteBlock(4);
-        delegate.pagesToServe = List.of(new Page(rawA, rawB), new Page(rawA2, rawB2));
+        delegate.pagesToServe = List.of(new Page(rawB));
         CachingSplit split = split();
+        DynamicFilter callerFilter = markerDynamicFilter();
 
         ConnectorPageSource source = provider.createPageSource(
                 null, null, split, new ConnectorTableHandle() {},
-                Optional.empty(), List.of(columnB), DynamicFilter.EMPTY);
+                Optional.empty(), List.of(columnB), callerFilter);
 
-        // Populate read requests the full raw layout from the delegate split/handle
+        // Disabled store returns WriteClaim.Unavailable, so the delegate keeps caller's columns & filter.
         assertSame(split.getDelegateSplit(), delegate.lastSplit);
         assertSame(split.getDelegateTableHandle(), delegate.lastTable);
-        assertEquals(List.of(columnA, columnB), delegate.lastColumns);
-        assertSame(DynamicFilter.EMPTY, delegate.lastDynamicFilter);
+        assertEquals(List.of(columnB), delegate.lastColumns);
+        assertSame(callerFilter, delegate.lastDynamicFilter);
+        assertSame(delegate.lastSource, source);
 
         List<Page> emitted = drain(source);
-        assertEquals(2, emitted.size());
-        assertEquals(1, emitted.get(0).getChannelCount());
+        assertEquals(1, emitted.size());
         assertSame(rawB, emitted.get(0).getBlock(0));
-        assertSame(rawB2, emitted.get(1).getBlock(0));
-
         assertFalse(store.isEnabled());
-        assertTrue(source.isFinished());
     }
 
     @Test
@@ -222,6 +263,7 @@ class CachingPageSourceProviderTest {
         assertEquals(42, BigintType.BIGINT.getLong(emitted.get(0).getBlock(0), 0));
 
         assertTrue(Files.size(diskStore.fileFor(split.getCacheKey())) > 0);
+        assertTrue(leftoverArtifacts(cacheDirectory).isEmpty());
         List<Page> cached = drain(diskStore.openRead(
                 split.getCacheKey(), List.of(0, 1), split.cachedChannelTypes()).orElseThrow());
         assertEquals(1, cached.size());
@@ -243,12 +285,14 @@ class CachingPageSourceProviderTest {
         SourcePage first = source.getNextSourcePage();
         assertEquals(20, BigintType.BIGINT.getLong(first.getPage().getBlock(0), 0));
         assertFalse(Files.exists(diskStore.fileFor(split.getCacheKey())), "temporary output is not visible as a slice");
+        assertTrue(Files.exists(lockFor(diskStore, split.getCacheKey())), "lock must stay held while populating");
 
         SourcePage second = source.getNextSourcePage();
         assertEquals(21, BigintType.BIGINT.getLong(second.getPage().getBlock(0), 0));
         assertTrue(source.isFinished());
         assertTrue(Files.exists(diskStore.fileFor(split.getCacheKey())));
         source.close();
+        assertTrue(leftoverArtifacts(cacheDirectory).isEmpty());
 
         List<Page> cached = drain(diskStore.openRead(split.getCacheKey(), List.of(0, 1), split.cachedChannelTypes()).orElseThrow());
         assertEquals(2, cached.size());
@@ -259,10 +303,266 @@ class CachingPageSourceProviderTest {
     }
 
     @Test
+    void concurrentColdMissWinnerPopulatesWhileLoserFallsBackWithCallerColumnsAndFilter(@TempDir Path cacheDirectory) throws Exception {
+        CountDownLatch winnerEnteredDelegate = new CountDownLatch(1);
+        CountDownLatch releaseWinner = new CountDownLatch(1);
+        List<List<ColumnHandle>> recordedColumns = new CopyOnWriteArrayList<>();
+        List<DynamicFilter> recordedFilters = new CopyOnWriteArrayList<>();
+        DynamicFilter loserFilter = markerDynamicFilter();
+
+        ConnectorPageSourceProvider coordinatedDelegate = new ConnectorPageSourceProvider() {
+            @Override
+            public ConnectorPageSource createPageSource(
+                    ConnectorTransactionHandle tx,
+                    ConnectorSession session,
+                    ConnectorSplit split,
+                    ConnectorTableHandle table,
+                    Optional<ConnectorTableCredentials> creds,
+                    List<ColumnHandle> columns,
+                    DynamicFilter df) {
+                recordedColumns.add(List.copyOf(columns));
+                recordedFilters.add(df);
+                if (columns.size() == 2) {
+                    // Winner: full raw slice read
+                    winnerEnteredDelegate.countDown();
+                    try {
+                        assertTrue(releaseWinner.await(5, TimeUnit.SECONDS), "winner timed out waiting to be released");
+                    }
+                    catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new RuntimeException(e);
+                    }
+                    return new FixedPageSource(List.of(bigintPage(10, 20)));
+                }
+                // Loser: caller-projected uncached read
+                return new FixedPageSource(List.of(bigintPage(20)));
+            }
+        };
+
+        FileSliceStore diskStore = new FileSliceStore(1024 * 1024, bigintTypeManager(), cacheDirectory, Map.of());
+        CachingPageSourceProvider diskProvider = new CachingPageSourceProvider(coordinatedDelegate, diskStore);
+        CachingSplit split = typedSplit();
+
+        try (ExecutorService pool = Executors.newFixedThreadPool(2)) {
+            Future<List<Page>> winnerFuture = pool.submit(() -> drain(diskProvider.createPageSource(
+                    null, null, split, new ConnectorTableHandle() {},
+                    Optional.empty(), List.of(columnA), DynamicFilter.EMPTY)));
+
+            assertTrue(winnerEnteredDelegate.await(5, TimeUnit.SECONDS), "winner must acquire lock and enter delegate");
+
+            // Loser runs while winner holds the lock: must not block and must keep its columns & filter.
+            List<Page> loserPages = drain(diskProvider.createPageSource(
+                    null, null, split, new ConnectorTableHandle() {},
+                    Optional.empty(), List.of(columnB), loserFilter));
+            assertEquals(1, loserPages.size());
+            assertEquals(20L, BigintType.BIGINT.getLong(loserPages.get(0).getBlock(0), 0));
+            assertFalse(Files.exists(diskStore.fileFor(sliceKey())), "loser must not publish to cache");
+
+            releaseWinner.countDown();
+            List<Page> winnerPages = winnerFuture.get(5, TimeUnit.SECONDS);
+            assertEquals(1, winnerPages.size());
+            assertEquals(10L, BigintType.BIGINT.getLong(winnerPages.get(0).getBlock(0), 0));
+        }
+
+        assertEquals(2, recordedColumns.size());
+        assertEquals(List.of(columnA, columnB), recordedColumns.get(0));
+        assertSame(DynamicFilter.EMPTY, recordedFilters.get(0));
+        assertEquals(List.of(columnB), recordedColumns.get(1));
+        assertSame(loserFilter, recordedFilters.get(1));
+        assertTrue(Files.exists(diskStore.fileFor(sliceKey())));
+        assertTrue(leftoverArtifacts(cacheDirectory).isEmpty());
+
+        // Subsequent query must hit the published slice without calling the delegate again.
+        List<Page> hitPages = drain(diskProvider.createPageSource(
+                null, null, split, new ConnectorTableHandle() {},
+                Optional.empty(), List.of(columnB), DynamicFilter.EMPTY));
+        assertEquals(20L, BigintType.BIGINT.getLong(hitPages.get(0).getBlock(0), 0));
+        assertEquals(2, recordedColumns.size(), "cache hit must not call delegate");
+    }
+
+    @Test
+    void alreadyCachedLockRaceReturnsCacheHitWithoutCallingDelegate(@TempDir Path cacheDirectory) throws IOException {
+        FileSliceStore setupStore = new FileSliceStore(1024 * 1024, bigintTypeManager(), cacheDirectory, Map.of());
+        try (FileSliceStore.WriteSession session = beginAcquired(
+                setupStore, sliceKey(), List.of("a", "b"), List.of("bigint", "bigint"))) {
+            session.write(bigintPage(42, 99));
+            session.complete();
+        }
+
+        // Fail the first openRead() call to simulate missing right before the winner publishes,
+        // then succeed on the post-AlreadyCached racedHit openRead().
+        AtomicInteger typeLookups = new AtomicInteger();
+        TypeManager flakyOnceTypeManager = (TypeManager) Proxy.newProxyInstance(
+                TypeManager.class.getClassLoader(),
+                new Class<?>[] {TypeManager.class},
+                (proxy, method, args) -> {
+                    if (!method.getName().equals("fromSqlType")) {
+                        return null;
+                    }
+                    if (typeLookups.incrementAndGet() == 1) {
+                        throw new RuntimeException("simulated transient read miss");
+                    }
+                    return BigintType.BIGINT;
+                });
+        FileSliceStore diskStore = new FileSliceStore(1024 * 1024, flakyOnceTypeManager, cacheDirectory, Map.of());
+        CachingPageSourceProvider diskProvider = new CachingPageSourceProvider(delegate, diskStore);
+
+        List<Page> pages = drain(diskProvider.createPageSource(
+                null, null, typedSplit(), new ConnectorTableHandle() {},
+                Optional.empty(), List.of(columnA), DynamicFilter.EMPTY));
+
+        assertEquals(1, pages.size());
+        assertEquals(42L, BigintType.BIGINT.getLong(pages.get(0).getBlock(0), 0));
+        assertEquals(0, delegate.callCount.get(), "AlreadyCached race must serve from cache without hitting delegate");
+        assertTrue(leftoverArtifacts(cacheDirectory).isEmpty());
+    }
+
+    @Test
+    void alreadyCachedRaceThatStillMissesFallsBackToDelegate(@TempDir Path cacheDirectory) throws IOException {
+        FileSliceStore diskStore = new FileSliceStore(1024 * 1024, bigintTypeManager(), cacheDirectory, Map.of());
+        Path target = diskStore.fileFor(sliceKey());
+        Files.createDirectories(target.getParent());
+        Files.writeString(target, "not a valid parquet file");
+
+        delegate.pagesToServe = List.of(bigintPage(77));
+        DynamicFilter callerFilter = markerDynamicFilter();
+        CachingPageSourceProvider diskProvider = new CachingPageSourceProvider(delegate, diskStore);
+
+        List<Page> pages = drain(diskProvider.createPageSource(
+                null, null, typedSplit(), new ConnectorTableHandle() {},
+                Optional.empty(), List.of(columnB), callerFilter));
+
+        assertEquals(1, pages.size());
+        assertEquals(77L, BigintType.BIGINT.getLong(pages.get(0).getBlock(0), 0));
+        assertEquals(1, delegate.callCount.get());
+        assertEquals(List.of(columnB), delegate.lastColumns);
+        assertSame(callerFilter, delegate.lastDynamicFilter);
+        assertTrue(leftoverArtifacts(cacheDirectory).isEmpty());
+    }
+
+    @Test
+    void delegateFailureDuringCreateAbortsAndReleasesLock(@TempDir Path cacheDirectory) throws IOException {
+        AtomicInteger attempts = new AtomicInteger();
+        ConnectorPageSourceProvider failOnce = new ConnectorPageSourceProvider() {
+            @Override
+            public ConnectorPageSource createPageSource(
+                    ConnectorTransactionHandle tx,
+                    ConnectorSession session,
+                    ConnectorSplit split,
+                    ConnectorTableHandle table,
+                    Optional<ConnectorTableCredentials> creds,
+                    List<ColumnHandle> columns,
+                    DynamicFilter df) {
+                if (attempts.incrementAndGet() == 1) {
+                    throw new RuntimeException("db unavailable");
+                }
+                return new FixedPageSource(List.of(bigintPage(5, 6)));
+            }
+        };
+
+        FileSliceStore diskStore = new FileSliceStore(1024 * 1024, bigintTypeManager(), cacheDirectory, Map.of());
+        CachingPageSourceProvider diskProvider = new CachingPageSourceProvider(failOnce, diskStore);
+
+        assertThrows(RuntimeException.class, () -> diskProvider.createPageSource(
+                null, null, typedSplit(), new ConnectorTableHandle() {},
+                Optional.empty(), List.of(columnA), DynamicFilter.EMPTY));
+        assertFalse(Files.exists(diskStore.fileFor(sliceKey())));
+        assertTrue(leftoverArtifacts(cacheDirectory).isEmpty(), "lock and temp must be cleaned up immediately on create failure");
+
+        // Next query must be able to claim the lock and populate cleanly.
+        List<Page> pages = drain(diskProvider.createPageSource(
+                null, null, typedSplit(), new ConnectorTableHandle() {},
+                Optional.empty(), List.of(columnA), DynamicFilter.EMPTY));
+        assertEquals(5L, BigintType.BIGINT.getLong(pages.get(0).getBlock(0), 0));
+        assertTrue(Files.exists(diskStore.fileFor(sliceKey())));
+        assertTrue(leftoverArtifacts(cacheDirectory).isEmpty());
+    }
+
+    @Test
+    void delegateFailureMidReadAbortsAndReleasesLock(@TempDir Path cacheDirectory) throws IOException {
+        ConnectorPageSource failingSource = new ConnectorPageSource() {
+            private int step;
+
+            @Override
+            public SourcePage getNextSourcePage() {
+                if (step++ == 0) {
+                    return SourcePage.create(bigintPage(1, 2));
+                }
+                throw new RuntimeException("db crashed mid-read");
+            }
+
+            @Override
+            public long getCompletedBytes() {
+                return 0;
+            }
+
+            @Override
+            public long getReadTimeNanos() {
+                return 0;
+            }
+
+            @Override
+            public boolean isFinished() {
+                return false;
+            }
+
+            @Override
+            public void close() {}
+        };
+
+        ConnectorPageSourceProvider failingDelegate = new ConnectorPageSourceProvider() {
+            @Override
+            public ConnectorPageSource createPageSource(
+                    ConnectorTransactionHandle tx,
+                    ConnectorSession session,
+                    ConnectorSplit split,
+                    ConnectorTableHandle table,
+                    Optional<ConnectorTableCredentials> creds,
+                    List<ColumnHandle> columns,
+                    DynamicFilter df) {
+                return failingSource;
+            }
+        };
+
+        FileSliceStore diskStore = new FileSliceStore(1024 * 1024, bigintTypeManager(), cacheDirectory, Map.of());
+        CachingPageSourceProvider diskProvider = new CachingPageSourceProvider(failingDelegate, diskStore);
+
+        ConnectorPageSource source = diskProvider.createPageSource(
+                null, null, typedSplit(), new ConnectorTableHandle() {},
+                Optional.empty(), List.of(columnA), DynamicFilter.EMPTY);
+        assertEquals(1L, BigintType.BIGINT.getLong(source.getNextSourcePage().getPage().getBlock(0), 0));
+        assertThrows(RuntimeException.class, source::getNextSourcePage);
+        source.close();
+
+        assertFalse(Files.exists(diskStore.fileFor(sliceKey())), "partial slice must never be published");
+        assertTrue(leftoverArtifacts(cacheDirectory).isEmpty(), "lock and temp must be cleaned up immediately on mid-read failure");
+    }
+
+    @Test
+    void beginWriteIOExceptionFallsBackToDelegateWithCallerColumnsAndFilter(@TempDir Path tempDir) throws IOException {
+        // Point cache root at a regular file so Files.createDirectories throws IOException.
+        Path notADirectory = tempDir.resolve("regular-file");
+        Files.writeString(notADirectory, "block directory creation");
+        FileSliceStore brokenStore = new FileSliceStore(1024 * 1024, bigintTypeManager(), notADirectory, Map.of());
+        CachingPageSourceProvider brokenProvider = new CachingPageSourceProvider(delegate, brokenStore);
+        delegate.pagesToServe = List.of(bigintPage(123));
+        DynamicFilter callerFilter = markerDynamicFilter();
+
+        List<Page> pages = drain(brokenProvider.createPageSource(
+                null, null, typedSplit(), new ConnectorTableHandle() {},
+                Optional.empty(), List.of(columnB), callerFilter));
+
+        assertEquals(123L, BigintType.BIGINT.getLong(pages.get(0).getBlock(0), 0));
+        assertEquals(List.of(columnB), delegate.lastColumns);
+        assertSame(callerFilter, delegate.lastDynamicFilter);
+    }
+
+    @Test
     void hitServesCachedPagesProjectedToRequestedOrder(@TempDir Path cacheDirectory) throws IOException {
         TypeManager typeManager = bigintTypeManager();
         FileSliceStore diskStore = new FileSliceStore(1024 * 1024, typeManager, cacheDirectory, Map.of());
-        try (FileSliceStore.WriteSession session = diskStore.beginWrite(sliceKey(), List.of("a", "b"), List.of("bigint", "bigint"))) {
+        try (FileSliceStore.WriteSession session = beginAcquired(
+                diskStore, sliceKey(), List.of("a", "b"), List.of("bigint", "bigint"))) {
             session.write(bigintPage(1, 2));
             session.complete();
         }
@@ -285,8 +585,8 @@ class CachingPageSourceProviderTest {
     @Test
     void hitWithNoRequestedColumnsStillReturnsRowCounts(@TempDir Path cacheDirectory) throws IOException {
         FileSliceStore diskStore = new FileSliceStore(1024 * 1024, bigintTypeManager(), cacheDirectory, Map.of());
-        try (FileSliceStore.WriteSession session = diskStore.beginWrite(
-                sliceKey(), List.of("a", "b"), List.of("bigint", "bigint"))) {
+        try (FileSliceStore.WriteSession session = beginAcquired(
+                diskStore, sliceKey(), List.of("a", "b"), List.of("bigint", "bigint"))) {
             session.write(bigintPage(1, 2));
             session.write(bigintPage(3, 4));
             session.complete();
@@ -322,14 +622,15 @@ class CachingPageSourceProviderTest {
         source.close();
 
         assertTrue(Files.exists(diskStore.fileFor(sliceKey())));
+        assertTrue(leftoverArtifacts(cacheDirectory).isEmpty());
     }
 
     @Test
     void untrustedHandleCacheHitStillServesSliceData(@TempDir Path cacheDirectory) throws IOException {
         // The cache-hit path serves provably correct slice bytes regardless of handle provenance.
         FileSliceStore diskStore = new FileSliceStore(1024 * 1024, bigintTypeManager(), cacheDirectory, Map.of());
-        try (FileSliceStore.WriteSession session = diskStore.beginWrite(
-                sliceKey(), List.of("a", "b"), List.of("bigint", "bigint"))) {
+        try (FileSliceStore.WriteSession session = beginAcquired(
+                diskStore, sliceKey(), List.of("a", "b"), List.of("bigint", "bigint"))) {
             session.write(bigintPage(1, 2));
             session.complete();
         }
@@ -353,7 +654,7 @@ class CachingPageSourceProviderTest {
     }
 
     @Test
-    void untrustedHandleRepopulateFailsLoudlyInsteadOfServingUnfilteredRows(@TempDir Path cacheDirectory) {
+    void untrustedHandleRepopulateFailsLoudlyWithoutCreatingLock(@TempDir Path cacheDirectory) throws IOException {
         FileSliceStore diskStore = new FileSliceStore(1024 * 1024, bigintTypeManager(), cacheDirectory, Map.of());
         CachingPageSourceProvider diskProvider = new CachingPageSourceProvider(delegate, diskStore);
         CachingTableHandle untrusted = new CachingTableHandle(
@@ -370,6 +671,7 @@ class CachingPageSourceProviderTest {
                         Optional.empty(), List.of(columnA), DynamicFilter.EMPTY));
         assertTrue(thrown.getMessage().contains("rebuilt from a planning note"));
         assertNull(delegate.lastSplit, "a delegate read must not be driven by an unverified handle");
+        assertTrue(leftoverArtifacts(cacheDirectory).isEmpty());
     }
 
     @Test
@@ -392,10 +694,11 @@ class CachingPageSourceProviderTest {
         List<Page> pages = drain(source);
         assertEquals(1, pages.size());
         assertTrue(Files.exists(diskStore.fileFor(sliceKey())), "trusted handle repopulates the slice");
+        assertTrue(leftoverArtifacts(cacheDirectory).isEmpty());
     }
 
     @Test
-    void closeBeforeFinishDiscardsPartialSlice(@TempDir Path cacheDirectory) throws IOException {
+    void closeBeforeFinishDiscardsPartialSliceAndReleasesLock(@TempDir Path cacheDirectory) throws IOException {
         delegate.pagesToServe = List.of(bigintPage(1, 2), bigintPage(3, 4));
         FileSliceStore diskStore = new FileSliceStore(1024 * 1024, bigintTypeManager(), cacheDirectory, Map.of());
         CachingPageSourceProvider diskProvider = new CachingPageSourceProvider(delegate, diskStore);
@@ -409,7 +712,7 @@ class CachingPageSourceProviderTest {
         source.close();
 
         assertFalse(Files.exists(diskStore.fileFor(sliceKey())));
-        assertTrue(temporaryFiles(cacheDirectory).isEmpty());
+        assertTrue(leftoverArtifacts(cacheDirectory).isEmpty(), "close before finish must remove lock and temp files");
     }
 
     @Test
@@ -446,7 +749,7 @@ class CachingPageSourceProviderTest {
     }
 
     @Test
-    void oversizeSliceNeverPublishes(@TempDir Path cacheDirectory) throws IOException {
+    void oversizeSliceNeverPublishesAndReleasesLock(@TempDir Path cacheDirectory) throws IOException {
         delegate.pagesToServe = List.of(bigintPage(1, 2));
         // Cap smaller than one page: everything is over cap from the first page
         FileSliceStore tinyStore = new FileSliceStore(1, bigintTypeManager(), cacheDirectory, Map.of());
@@ -461,6 +764,6 @@ class CachingPageSourceProviderTest {
         assertEquals(1, emitted.size());
         assertEquals(1L, BigintType.BIGINT.getLong(emitted.get(0).getBlock(0), 0));
         assertFalse(Files.exists(tinyStore.fileFor(sliceKey())));
-        assertTrue(temporaryFiles(cacheDirectory).isEmpty());
+        assertTrue(leftoverArtifacts(cacheDirectory).isEmpty(), "oversize abort must remove lock and temp files");
     }
 }

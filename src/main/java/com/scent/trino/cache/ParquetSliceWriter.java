@@ -23,19 +23,19 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.UUID;
 
 /** Writes Trino Pages using Trino's native Parquet writer. */
 final class ParquetSliceWriter {
     private ParquetSliceWriter() {}
 
     static StreamingWriter open(Path target,
+            String attemptId,
             List<String> columnNames,
             List<String> typeNames,
             TypeManager typeManager) throws IOException {
         validate(columnNames, typeNames, typeManager);
         Files.createDirectories(target.getParent());
-        Path temporary = target.getParent().resolve("slice-" + UUID.randomUUID() + ".parquet.tmp");
+        Path temporary = target.getParent().resolve("slice-" + attemptId + ".parquet.tmp");
 
         try {
             List<Type> types = typeNames.stream()
